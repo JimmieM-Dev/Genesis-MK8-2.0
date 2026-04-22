@@ -17,6 +17,72 @@ st.set_page_config(page_title="Genesis — Trade Analytics", layout="wide")
 # Initialise the SQLite store before anything reads from it.
 storage.init_db()
 
+
+# ---------------- Auth gate ----------------
+# Every visitor signs up / logs in before reaching the dashboard. Data is
+# partitioned per user so each person gets their own accounts & trades.
+def _render_auth_screen() -> None:
+    st.markdown(
+        """
+        <style>
+        .auth-card { max-width: 460px; margin: 40px auto; padding: 28px 26px;
+            background: #0b1220; border: 1px solid rgba(255,255,255,0.05);
+            border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+        .auth-title { font-size: 22px; font-weight: 800; margin-bottom: 4px; }
+        .auth-sub { color: #94a3b8; font-size: 13px; margin-bottom: 18px; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    with st.container():
+        st.markdown("<div class='auth-card'>", unsafe_allow_html=True)
+        st.markdown(
+            "<div class='auth-title'>Genesis</div>"
+            "<div class='auth-sub'>Your personal trade journal & analytics dashboard.</div>",
+            unsafe_allow_html=True,
+        )
+        tab_login, tab_signup = st.tabs(["Log in", "Sign up"])
+        with tab_login:
+            with st.form("login_form", clear_on_submit=False):
+                u = st.text_input("Username", key="login_username")
+                p = st.text_input("Password", type="password", key="login_password")
+                if st.form_submit_button("Log in", use_container_width=True):
+                    user = storage.authenticate(u, p)
+                    if not user:
+                        st.error("Invalid username or password.")
+                    else:
+                        st.session_state["user"] = user
+                        st.rerun()
+        with tab_signup:
+            with st.form("signup_form", clear_on_submit=False):
+                nu = st.text_input("Choose a username", key="signup_username")
+                nd = st.text_input("Display name (shown in greetings)", key="signup_display")
+                np1 = st.text_input("Password (min 6 chars)", type="password", key="signup_pw1")
+                np2 = st.text_input("Confirm password", type="password", key="signup_pw2")
+                if st.form_submit_button("Create account", use_container_width=True):
+                    if np1 != np2:
+                        st.error("Passwords do not match.")
+                    else:
+                        try:
+                            user = storage.create_user(nu, nd, np1)
+                            st.session_state["user"] = user
+                            st.success(f"Welcome, {user['display_name']}!")
+                            st.rerun()
+                        except ValueError as e:
+                            st.error(str(e))
+        st.markdown("</div>", unsafe_allow_html=True)
+
+
+if "user" not in st.session_state:
+    st.session_state["user"] = None
+
+if not st.session_state.get("user"):
+    _render_auth_screen()
+    st.stop()
+
+USER = st.session_state["user"]
+USER_ID = USER["id"]
+
 # ---------------- CSS (pixel-tuned) ----------------
 st.markdown(
     """
@@ -291,10 +357,10 @@ for key in ["imports","last_added","show_top_uploader","edit_widgets_open","last
 
 
 def _refresh_imports_from_db():
-    """Hydrate st.session_state['imports'] from the persistent store."""
+    """Hydrate st.session_state['imports'] for the current user."""
     st.session_state["imports"] = {}
-    for acct in storage.list_accounts():
-        grouped = storage.get_trades(acct)
+    for acct in storage.list_accounts(USER_ID):
+        grouped = storage.get_trades(USER_ID, acct)
         if "Action" not in grouped.columns and "ActionOpen" in grouped.columns:
             grouped["Action"] = grouped["ActionOpen"]
         st.session_state["imports"][acct] = {
@@ -304,53 +370,80 @@ def _refresh_imports_from_db():
 
 
 def _persist_and_refresh(account: str, grouped_df: pd.DataFrame) -> tuple[int, int]:
-    inserted, dups = storage.add_trades(account, grouped_df)
+    inserted, dups = storage.add_trades(USER_ID, account, grouped_df)
     _refresh_imports_from_db()
     st.session_state["last_added"] = account
     st.session_state["last_import_ts"] = datetime.utcnow()
     return inserted, dups
 
 
-# Hydrate in-memory imports from SQLite so data persists across restarts.
+def _open_sidebar_panel(panel_key: str | None) -> None:
+    """Ensure only one sidebar panel is open at a time."""
+    for k in (
+        "sidebar_manual_open",
+        "sidebar_auto_open",
+        "sidebar_single_open",
+        "sidebar_manage_open",
+    ):
+        st.session_state[k] = (k == panel_key)
+
+
+# Hydrate this user's imports from SQLite so data persists across restarts.
 _refresh_imports_from_db()
 
-# Seed a demo account only the very first time the DB is empty.
+# Seed a demo account only the first time THIS user logs in (empty DB for them).
 if not st.session_state["imports"]:
     raw_demo = make_demo_data(240)
     _, grouped_demo = process_mt5_df(raw_demo)
     _persist_and_refresh("Demo Account", grouped_demo)
 
-# ---------------- Sidebar: Imports ----------------
-st.sidebar.markdown("<div style='margin-bottom:8px;font-weight:700;color:#e6eef8'>Imports</div>", unsafe_allow_html=True)
+# ---------------- Sidebar: user card + imports menu ----------------
 with st.sidebar:
-    st.markdown("<div class='side-buttons'>", unsafe_allow_html=True)
-    col1, col2 = st.columns([1,1])
+    st.markdown(
+        f"<div style='padding:10px 4px 14px 4px;border-bottom:1px solid rgba(255,255,255,0.05);margin-bottom:10px'>"
+        f"<div style='font-size:12px;color:#94a3b8'>Signed in as</div>"
+        f"<div style='font-size:15px;font-weight:700'>{USER['display_name']}</div>"
+        f"<div style='font-size:11px;color:#6b7280'>@{USER['username']}</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    if st.button("Log out", key="logout_btn", use_container_width=True):
+        st.session_state["user"] = None
+        for k in (
+            "imports", "last_added", "last_selected_accounts",
+            "sidebar_manual_open", "sidebar_auto_open",
+            "sidebar_single_open", "sidebar_manage_open",
+        ):
+            st.session_state.pop(k, None)
+        st.rerun()
 
-    # Manual import toggle
-    if col1.button("📁", key="icon_manual"):
-        st.session_state["sidebar_manual_open"] = not st.session_state.get("sidebar_manual_open", False)
-    col1.markdown("<div class='side-label'>Manual Imports</div>", unsafe_allow_html=True)
+st.sidebar.markdown(
+    "<div style='margin:14px 0 6px 0;font-weight:700;color:#e6eef8'>Trade data</div>",
+    unsafe_allow_html=True,
+)
 
-    # Automatic MT5 import toggle
-    if col2.button("🔁", key="icon_auto"):
-        st.session_state["sidebar_auto_open"] = not st.session_state.get("sidebar_auto_open", False)
-    col2.markdown("<div class='side-label'>Automatic Sync (MT5)</div>", unsafe_allow_html=True)
-
-    col3, col4 = st.columns([1,1])
-    if col3.button("✍️", key="icon_single"):
-        st.session_state["sidebar_single_open"] = not st.session_state.get("sidebar_single_open", False)
-    col3.markdown("<div class='side-label'>Add Single Trade</div>", unsafe_allow_html=True)
-
-    if col4.button("🗂️", key="icon_manage"):
-        st.session_state["sidebar_manage_open"] = not st.session_state.get("sidebar_manage_open", False)
-    col4.markdown("<div class='side-label'>Manage Data</div>", unsafe_allow_html=True)
-    st.markdown("</div>", unsafe_allow_html=True)
+_PANEL_LABELS = [
+    ("sidebar_manual_open", "📁 Manual imports"),
+    ("sidebar_auto_open", "🔁 Automatic sync (MT5)"),
+    ("sidebar_single_open", "✍️ Add single trade"),
+    ("sidebar_manage_open", "🗂️ Manage data"),
+]
+for key, label in _PANEL_LABELS:
+    is_open = st.session_state.get(key, False)
+    if st.sidebar.button(
+        ("▼ " if is_open else "▶ ") + label,
+        key=f"btn_{key}",
+        use_container_width=True,
+        type="primary" if is_open else "secondary",
+    ):
+        _open_sidebar_panel(None if is_open else key)
+        st.rerun()
 
 # ---------------- Manual Imports ----------------
 if st.session_state.get("sidebar_manual_open", False):
     st.sidebar.markdown("<div class='small-muted-2'>Manual — upload MT5 CSV/XLSX or other broker CSVs. Re-uploading into an existing account only adds new trades (duplicates are ignored).</div>", unsafe_allow_html=True)
     uploaded_files = st.sidebar.file_uploader("Upload file(s)", accept_multiple_files=True, key="sidebar_upload")
-    existing_accounts = storage.list_accounts()
+    existing_accounts = storage.list_accounts(USER_ID)
     account_choice = st.sidebar.selectbox(
         "Add to account",
         ["<new account>"] + existing_accounts,
@@ -385,11 +478,30 @@ if st.session_state.get("sidebar_manual_open", False):
 
 # ---------------- Automatic MT5 Imports ----------------
 if st.session_state.get("sidebar_auto_open", False):
-    st.sidebar.markdown("<div class='small-muted-2'>Automatic — connect to MT5</div>", unsafe_allow_html=True)
-    login = st.text_input("Login", key="mt5_login")
-    password = st.text_input("Password", type="password", key="mt5_password")
-    server = st.text_input("Server", key="mt5_server")
-    acct_label = st.text_input("Account label (optional)", key="mt5_label")
+    try:
+        import MetaTrader5 as mt5  # type: ignore
+        _MT5_OK = True
+        _MT5_ERR = ""
+    except Exception as _e:
+        mt5 = None  # type: ignore
+        _MT5_OK = False
+        _MT5_ERR = str(_e)
+
+    st.sidebar.markdown(
+        "<div class='small-muted-2'>Automatic — connect to a running MT5 terminal and pull trade history.</div>",
+        unsafe_allow_html=True,
+    )
+
+    if not _MT5_OK:
+        st.sidebar.warning(
+            "MT5 auto-sync is not available on this machine. The official "
+            "free `MetaTrader5` Python package is Windows-only, and "
+            "Streamlit Cloud runs on Linux — so this option only works if "
+            "you self-host Genesis on a Windows machine (or a Windows VPS) "
+            "with the MT5 terminal installed. For now, use **Manual imports** "
+            "and upload your MT5 report CSV."
+        )
+        st.sidebar.caption(f"Import error: {_MT5_ERR}" if _MT5_ERR else "")
 
     if "mt5_accounts" not in st.session_state:
         st.session_state["mt5_accounts"] = []
@@ -397,11 +509,12 @@ if st.session_state.get("sidebar_auto_open", False):
     from datetime import datetime as _dt, timedelta as _td
 
     def connect_and_fetch_mt5(login, password, server, label=None):
-        """Connects to MT5, fetches trade history, stores in session_state."""
+        if not _MT5_OK or mt5 is None:
+            return False, "MetaTrader5 Python package not installed (Windows only)."
         try:
             if not mt5.initialize():
                 return False, f"MT5 initialize() failed: {mt5.last_error()}"
-            if not mt5.login(int(login), password=password, server=server):
+            if password and not mt5.login(int(login), password=password, server=server):
                 mt5.shutdown()
                 return False, f"MT5 login failed: {mt5.last_error()}"
             end_time = _dt.utcnow()
@@ -418,11 +531,11 @@ if st.session_state.get("sidebar_auto_open", False):
             if not grouped.empty:
                 _persist_and_refresh(key, grouped)
             else:
-                storage.ensure_account(key)
+                storage.ensure_account(USER_ID, key)
                 _refresh_imports_from_db()
                 st.session_state["last_added"] = key
                 st.session_state["last_import_ts"] = datetime.utcnow()
-            if not any(acct.get("login")==login and acct.get("server")==server for acct in st.session_state["mt5_accounts"]):
+            if not any(acct.get("login") == login and acct.get("server") == server for acct in st.session_state["mt5_accounts"]):
                 st.session_state["mt5_accounts"].append({"login": login, "server": server, "label": key})
             mt5.shutdown()
             return True, f"Imported MT5 account {key}"
@@ -433,34 +546,34 @@ if st.session_state.get("sidebar_auto_open", False):
                 pass
             return False, str(e)
 
-    if st.sidebar.button("Connect & Fetch MT5"):
+    with st.sidebar.form("mt5_form"):
+        login = st.text_input("Login", key="mt5_login", disabled=not _MT5_OK)
+        password = st.text_input("Password", type="password", key="mt5_password", disabled=not _MT5_OK)
+        server = st.text_input("Server", key="mt5_server", disabled=not _MT5_OK)
+        acct_label = st.text_input("Account label (optional)", key="mt5_label", disabled=not _MT5_OK)
+        submit_mt5 = st.form_submit_button("Connect & fetch", disabled=not _MT5_OK)
+
+    if submit_mt5:
         if not (login and password and server):
             st.sidebar.error("Fill all MT5 fields")
         else:
             success, msg = connect_and_fetch_mt5(login, password, server, acct_label)
-            if success:
-                st.sidebar.success(msg)
-            else:
-                st.sidebar.error(msg)
+            (st.sidebar.success if success else st.sidebar.error)(msg)
 
-    # list previously connected accounts
     if st.session_state["mt5_accounts"]:
         st.sidebar.markdown("<hr>", unsafe_allow_html=True)
         for i, acct in enumerate(st.session_state["mt5_accounts"]):
-            cols = st.sidebar.columns([3,1])
+            cols = st.sidebar.columns([3, 1])
             cols[0].markdown(f"**{acct['label']}**")
-            if cols[1].button("Sync now", key=f"sync_{i}"):
+            if cols[1].button("Sync", key=f"sync_{i}", disabled=not _MT5_OK):
                 success, msg = connect_and_fetch_mt5(acct["login"], password="", server=acct["server"], label=acct["label"])
-                if success:
-                    st.sidebar.success(f"Synced {acct['label']}")
-                else:
-                    st.sidebar.error(f"Failed syncing {acct['label']}: {msg}")
+                (st.sidebar.success if success else st.sidebar.error)(msg)
 
 # ---------------- Add a single trade ----------------
 if st.session_state.get("sidebar_single_open", False):
     st.sidebar.markdown("<div class='small-muted-2'>Log a single trade by hand. Goes straight into the selected account.</div>", unsafe_allow_html=True)
     with st.sidebar.form("add_single_trade"):
-        existing = storage.list_accounts()
+        existing = storage.list_accounts(USER_ID)
         single_account_choice = st.selectbox(
             "Account",
             (existing or []) + ["<new account>"],
@@ -525,7 +638,7 @@ if st.session_state.get("sidebar_single_open", False):
 # ---------------- Manage Data ----------------
 if st.session_state.get("sidebar_manage_open", False):
     st.sidebar.markdown("<div class='small-muted-2'>Rename, delete, clear or export persisted accounts.</div>", unsafe_allow_html=True)
-    summary = storage.account_summary()
+    summary = storage.account_summary(USER_ID)
     if not summary:
         st.sidebar.info("No accounts saved yet.")
     else:
@@ -546,14 +659,14 @@ if st.session_state.get("sidebar_manage_open", False):
                 )
                 if st.button("Rename", key=f"rename_btn_{name}"):
                     try:
-                        storage.rename_account(name, new_name)
+                        storage.rename_account(USER_ID, name, new_name)
                         _refresh_imports_from_db()
                         st.success(f"Renamed {name} → {new_name}")
                         st.rerun()
                     except Exception as e:
                         st.error(str(e))
                 if st.button(f"Clear trades (keep account)", key=f"clear_btn_{name}"):
-                    storage.clear_account(name)
+                    storage.clear_account(USER_ID, name)
                     _refresh_imports_from_db()
                     st.success(f"Cleared trades for {name}")
                     st.rerun()
@@ -564,7 +677,7 @@ if st.session_state.get("sidebar_manage_open", False):
                     if not confirm_delete:
                         st.warning("Tick the confirmation box first.")
                     else:
-                        storage.delete_account(name)
+                        storage.delete_account(USER_ID, name)
                         _refresh_imports_from_db()
                         if st.session_state.get("last_added") == name:
                             st.session_state["last_added"] = None
@@ -578,7 +691,7 @@ if st.session_state.get("sidebar_manage_open", False):
     st.sidebar.markdown("---")
     st.sidebar.download_button(
         "⬇️ Export all trades (CSV)",
-        data=storage.export_all_csv(),
+        data=storage.export_all_csv(USER_ID),
         file_name="genesis_trades.csv",
         mime="text/csv",
         key="export_all_csv",
@@ -665,7 +778,7 @@ else:
 header_left, header_right = st.columns([1,2])
 with header_left:
     st.markdown(
-        f"<div style='padding:6px 0; font-size:16px; font-weight:700'>{greet}!</div>",
+        f"<div style='padding:6px 0; font-size:16px; font-weight:700'>{greet}, {USER['display_name']}!</div>",
         unsafe_allow_html=True
     )
 
@@ -722,68 +835,87 @@ if st.session_state.get("show_top_uploader", False):
                 st.success(" | ".join(msgs))
     st.markdown("</div>", unsafe_allow_html=True)
 
-# Edit widgets toggles
+# Edit widgets toggles — actually hides/shows KPI cards below.
 if st.session_state["edit_widgets_open"]:
-    with st.expander("Edit Widgets — Toggle top metrics visibility", expanded=True):
-        v = st.session_state["visible_metrics"]
-        new_v = {}
-        for k in v:
-            new_v[k] = st.checkbox(k, value=v[k], key=f"vis_{k}")
-        st.session_state["visible_metrics"] = new_v
+    with st.expander("Edit widgets — toggle top metrics", expanded=True):
+        v = dict(st.session_state["visible_metrics"])
+        cols = st.columns(min(len(v), 5))
+        for i, k in enumerate(list(v.keys())):
+            with cols[i % len(cols)]:
+                v[k] = st.checkbox(k, value=v[k], key=f"vis_{k}")
+        c1, c2 = st.columns([1, 5])
+        if c1.button("Done", key="edit_widgets_done"):
+            st.session_state["edit_widgets_open"] = False
+        st.session_state["visible_metrics"] = v
 
-# ---------------- Top metrics ----------------
-col_net, col_exp, col_pf, col_winpct, col_awl = st.columns([1.2, 0.8, 0.8, 0.8, 1.2])
+# ---------------- Top metrics (dynamic render) ----------------
+try:
+    avg_win_val = round(filtered[filtered["Profit"] > 0]["Profit"].mean() if not filtered[filtered["Profit"] > 0].empty else 0, 2)
+except Exception:
+    avg_win_val = 0.0
+try:
+    avg_loss_val = round(abs(filtered[filtered["Profit"] < 0]["Profit"].mean()) if not filtered[filtered["Profit"] < 0].empty else 0, 2)
+except Exception:
+    avg_loss_val = 0.0
 
-with col_net:
+
+def _kpi_net_pnl():
     st.markdown("<div class='card'>", unsafe_allow_html=True)
     st.markdown("<div class='kpi-title'>Net PnL</div>", unsafe_allow_html=True)
     pnl_color = "#26a269" if total_profit > 0 else ("#ff5b5b" if total_profit < 0 else "#9ca3af")
-    pnl_text = f"${total_profit:,.2f}"
-    st.markdown(f"<div class='kpi-val'><div style='font-size:22px;font-weight:800;color:{pnl_color}'>{pnl_text}</div><div style='font-size:12px;color:#94a3b8'>trades {total_trades}</div></div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='kpi-val'><div style='font-size:22px;font-weight:800;color:{pnl_color}'>${total_profit:,.2f}</div>"
+        f"<div style='font-size:12px;color:#94a3b8'>trades {total_trades}</div></div>",
+        unsafe_allow_html=True,
+    )
     st.markdown("</div>", unsafe_allow_html=True)
 
-with col_exp:
+
+def _kpi_expectancy():
     st.markdown("<div class='card'>", unsafe_allow_html=True)
     st.markdown("<div class='kpi-title'>Trade Expectancy</div>", unsafe_allow_html=True)
-    st.markdown(f"<div class='kpi-val'><div style='font-size:18px;font-weight:700'>${expectancy:.2f}</div><div style='font-size:12px;color:#94a3b8'>avg ${avg_win:.2f} / ${avg_loss:.2f}</div></div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='kpi-val'><div style='font-size:18px;font-weight:700'>${expectancy:.2f}</div>"
+        f"<div style='font-size:12px;color:#94a3b8'>avg ${avg_win:.2f} / ${avg_loss:.2f}</div></div>",
+        unsafe_allow_html=True,
+    )
     st.markdown("</div>", unsafe_allow_html=True)
 
-with col_pf:
+
+def _kpi_profit_factor():
     st.markdown("<div class='card'>", unsafe_allow_html=True)
     st.markdown("<div class='kpi-title'>Profit Factor</div>", unsafe_allow_html=True)
     pf_display = pf if (not math.isinf(pf) and not math.isnan(pf)) else (pf if math.isinf(pf) else 0.0)
     svg_pf = ring_svg_pf(pf_display, min_v=0, max_v=3, size=48, thickness=6, positive_threshold=1.0)
-    st.markdown(f"<div style='display:flex;align-items:center;justify-content:space-between'><div style='font-weight:800;font-size:18px'>{(f'{pf_display:.2f}' if (pf_display is not None and not math.isinf(pf_display)) else '∞')}</div>{svg_pf}</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div style='display:flex;align-items:center;justify-content:space-between'>"
+        f"<div style='font-weight:800;font-size:18px'>"
+        f"{(f'{pf_display:.2f}' if (pf_display is not None and not math.isinf(pf_display)) else '∞')}"
+        f"</div>{svg_pf}</div>",
+        unsafe_allow_html=True,
+    )
     st.markdown("</div>", unsafe_allow_html=True)
 
-with col_winpct:
+
+def _kpi_win_rate():
     st.markdown("<div class='card'>", unsafe_allow_html=True)
     st.markdown("<div class='kpi-title'>Trade Win %</div>", unsafe_allow_html=True)
     svg_win = ring_svg_winpct(win_rate, size=48, thickness=7)
-    st.markdown(f"<div style='display:flex;align-items:center;justify-content:space-between'><div style='font-weight:800;font-size:18px'>{win_rate:.2f}%</div>{svg_win}</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div style='display:flex;align-items:center;justify-content:space-between'>"
+        f"<div style='font-weight:800;font-size:18px'>{win_rate:.2f}%</div>{svg_win}</div>",
+        unsafe_allow_html=True,
+    )
     st.markdown("</div>", unsafe_allow_html=True)
 
-with col_awl:
+
+def _kpi_avg_win_loss():
     st.markdown("<div class='card'>", unsafe_allow_html=True)
     st.markdown("<div class='kpi-title'>Avg win/loss trade</div>", unsafe_allow_html=True)
-
-    try:
-        avg_win_val = round(filtered[filtered["Profit"] > 0]["Profit"].mean() if not filtered[filtered["Profit"] > 0].empty else 0, 2)
-    except Exception:
-        avg_win_val = 0.0
-    try:
-        avg_loss_val = round(abs(filtered[filtered["Profit"] < 0]["Profit"].mean()) if not filtered[filtered["Profit"] < 0].empty else 0, 2)
-    except Exception:
-        avg_loss_val = 0.0
-
     total = avg_win_val + avg_loss_val
-    if total > 0:
-        left_pct = int(round((avg_win_val / total) * 100))
-    else:
-        left_pct = 50
+    left_pct = int(round((avg_win_val / total) * 100)) if total > 0 else 50
     right_pct = 100 - left_pct
-
-    bar_html = (
+    st.markdown(
         f"<div style='width:100%; margin-top:6px;'>"
         f"  <div style='height:10px; width:100%; display:flex; border-radius:8px; overflow:hidden;'>"
         f"    <div style='width:{left_pct}%; background:#26a269;'></div>"
@@ -793,11 +925,28 @@ with col_awl:
         f"    <div style='color:#26a269;'>${avg_win_val:.2f}</div>"
         f"    <div style='color:#ff5b5b;'>${avg_loss_val:.2f}</div>"
         f"  </div>"
-        f"</div>"
+        f"</div>",
+        unsafe_allow_html=True,
     )
-
-    st.markdown(bar_html, unsafe_allow_html=True)
     st.markdown("</div>", unsafe_allow_html=True)
+
+
+_METRIC_RENDERERS = [
+    ("Net PnL", 1.2, _kpi_net_pnl),
+    ("Trade Expectancy", 0.9, _kpi_expectancy),
+    ("Profit Factor", 0.9, _kpi_profit_factor),
+    ("Trade Win %", 0.9, _kpi_win_rate),
+    ("Avg win/loss trade", 1.2, _kpi_avg_win_loss),
+]
+_visible = st.session_state.get("visible_metrics", {})
+_active = [m for m in _METRIC_RENDERERS if _visible.get(m[0], True)]
+if _active:
+    _cols = st.columns([w for _, w, _ in _active])
+    for (name, _w, render), col in zip(_active, _cols):
+        with col:
+            render()
+else:
+    st.info("All top metrics are hidden. Click **Edit widgets** to bring them back.")
 
 # ---------------- Mid area ----------------
 col_left, col_mid, col_right = st.columns([1.4, 2.4, 1.4])
