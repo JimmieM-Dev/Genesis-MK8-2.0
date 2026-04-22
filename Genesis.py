@@ -1,6 +1,6 @@
 # Genesis-MK8-2.0 — Trade analytics app with persistent SQLite storage.
-# Originally a single-file Streamlit Tradezella clone; now backed by a local
-# database so imports survive restarts and new trades can be appended over time.
+# Streamlit entry point. Run with: streamlit run Genesis.py
+# Persistence lives in storage.py (SQLite at ./data/genesis.db).
 import io
 import math
 import numpy as np

@@ -25,7 +25,7 @@ The big upgrade over the original `Genesis` app:
 
 ```bash
 pip install -r requirements.txt
-streamlit run app.py
+streamlit run Genesis.py
 ```
 
 Then open http://localhost:8501.
@@ -36,11 +36,11 @@ will install dependencies and launch the app automatically.
 ## Where is my data?
 
 All trades live in a single SQLite file at `data/genesis.db` (relative to
-`app.py`). To store it somewhere else, set the `GENESIS_DB_PATH` environment
+`Genesis.py`). To store it somewhere else, set the `GENESIS_DB_PATH` environment
 variable before launching Streamlit:
 
 ```bash
-GENESIS_DB_PATH=/path/to/my/genesis.db streamlit run app.py
+GENESIS_DB_PATH=/path/to/my/genesis.db streamlit run Genesis.py
 ```
 
 The `data/` folder and any `*.db` files are git-ignored — your trade history
@@ -58,7 +58,7 @@ computed from the rows that are present.
 ## Project layout
 
 ```
-app.py          # Streamlit dashboard (KPIs, charts, filters, uploaders)
+Genesis.py      # Streamlit dashboard (KPIs, charts, filters, uploaders)
 storage.py      # SQLite persistence layer
 requirements.txt
 .devcontainer/  # Codespaces/dev-container setup
